@@ -1,3 +1,35 @@
+import time, re, hashlib, secrets
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urljoin
+from urllib.robotparser import RobotFileParser
+import requests
+from bs4 import BeautifulSoup
+
+SITES = {'Хабр':'habr','VC.ru':'vc','Пикабу':'pikabu'}
+AGENT='CommentResearch/0.1'
+
+def dt(v):
+    try:
+        if isinstance(v,(int,float)) or (isinstance(v,str) and v.isdigit()): return datetime.fromtimestamp(float(v),timezone.utc)
+        d=datetime.fromisoformat(str(v).replace('Z','+00:00'))
+        return d.astimezone(timezone.utc) if d.tzinfo else None
+    except (ValueError,TypeError,OverflowError,OSError): return None
+
+def clean(v): return BeautifulSoup(str(v or ''),'html.parser').get_text(' ',strip=True)
+
+class Client:
+    def __init__(self):
+        self.s=requests.Session(); self.s.headers['User-Agent']=AGENT; self.robots={}; self.last=0; self.delay=1.5
+    def raw(self,url,params=None,check=None):
+        for hop in range(6):
+            if check: check(url)
+            time.sleep(max(0,self.delay-(time.monotonic()-self.last)))
+            self.last=time.monotonic()
+            r=self.s.get(url,params=params,timeout=25,allow_redirects=False)
+            if r.status_code in (301,302,303,307,308):
+                target=urljoin(r.url,r.headers.get('Location',''))
+                old,new=urlparse(r.url),urlparse(target)
+                if not r.headers.get('Location') or new.scheme!='https' or new.netloc!=old.netloc:
                     raise RuntimeError(f'Непроверенный редирект: {r.url} -> {target}')
                 if target==r.url: raise RuntimeError(f'Циклический редирект: {target}')
                 url,params=target,None
@@ -119,4 +151,3 @@ def collect(sites,start,end,max_pages,mode,lookback,keywords,min_comments,anon,l
             report['errors']+=1
             log(f'{site}: остановлено: {e}')
     return rows,reports
-    
