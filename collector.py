@@ -1,39 +1,19 @@
-import time, re, hashlib, secrets
-from datetime import datetime, timezone
-from urllib.parse import urlparse, urljoin
-from urllib.robotparser import RobotFileParser
-import requests
-from bs4 import BeautifulSoup
-
-SITES = {'Хабр':'habr','VC.ru':'vc','Пикабу':'pikabu'}
-AGENT='CommentResearch/0.1'
-
-def dt(v):
-    try:
-        if isinstance(v,(int,float)): return datetime.fromtimestamp(v,timezone.utc)
-        d=datetime.fromisoformat(str(v).replace('Z','+00:00'))
-        return d.astimezone(timezone.utc) if d.tzinfo else None
-    except (ValueError,TypeError,OverflowError,OSError): return None
-
-def clean(v): return BeautifulSoup(str(v or ''),'html.parser').get_text(' ',strip=True)
-
-class Client:
-    def __init__(self):
-        self.s=requests.Session(); self.s.headers['User-Agent']=AGENT; self.robots={}; self.last=0; self.delay=1.5
-    def raw(self,url,params=None):
-        time.sleep(max(0,self.delay-(time.monotonic()-self.last)))
-        self.last=time.monotonic()
-        r=self.s.get(url,params=params,timeout=25,allow_redirects=False)
-        if r.status_code != 200: raise RuntimeError(f'HTTP {r.status_code}: {url}')
-        return r
-    def get(self,url,params=None):
+                    raise RuntimeError(f'Непроверенный редирект: {r.url} -> {target}')
+                if target==r.url: raise RuntimeError(f'Циклический редирект: {target}')
+                url,params=target,None
+                continue
+            if r.status_code != 200: raise RuntimeError(f'HTTP {r.status_code}: {r.url}; ответ: {r.text[:250]}')
+            return r
+        raise RuntimeError('Слишком много перенаправлений: '+url)
+    def check(self,url):
         p=urlparse(url); root=f'{p.scheme}://{p.netloc}'
         if root not in self.robots:
             rp=RobotFileParser(); rp.parse(self.raw(root+'/robots.txt').text.splitlines()); self.robots[root]=rp
         rp=self.robots[root]
         if not rp.can_fetch(AGENT,url): raise RuntimeError('Запрещено robots.txt: '+url)
         self.delay=max(1.5,rp.crawl_delay(AGENT) or 0,rp.crawl_delay('*') or 0)
-        return self.raw(url,params)
+    def get(self,url,params=None):
+        return self.raw(url,params,check=self.check)
 
 def post(site,id,title,date,url,count=None):
     return dict(site=site,post_id=str(id),post_title=title or '',post_date=dt(date),post_url=url,expected=count)
@@ -43,9 +23,10 @@ def discover(c,site,max_pages,log):
     for page in range(1,max_pages+1):
         batch=[]
         if site=='habr':
-            j=c.get('https://habr.com/kek/v2/articles/',{'fl':'ru','hl':'ru','sort':'date','page':page}).json()
-            refs=j['articleRefs']
-            for id in j['publicationIds']:
+            j=c.get('https://habr.com/kek/v2/articles/',{'fl':'ru','hl':'ru','sort':'date','period':'monthly','page':page}).json()
+            refs=j.get('publicationRefs',j.get('articleRefs'))
+            if not isinstance(refs,dict): raise ValueError('Неизвестная структура ленты Хабра')
+            for id in j.get('publicationIds',list(refs)):
                 x=refs[str(id)]; batch.append(post(site,id,x.get('titleHtml'),x.get('timePublished'),f'https://habr.com/ru/articles/{id}/',x.get('statistics',{}).get('commentsCount')))
         elif site=='vc':
             j=c.get('https://api.vc.ru/v2.8/timeline',{'sorting':'new',**cursor}).json()['result']
@@ -57,16 +38,23 @@ def discover(c,site,max_pages,log):
                 last=batch[-1]; cursor={'lastId':last['post_id']}
                 if last['post_date']: cursor['lastSortingValue']=int(last['post_date'].timestamp())
         else:
-            soup=BeautifulSoup(c.get('https://pikabu.ru/new',{'page':page}).text,'html.parser')
+            response=c.get('https://pikabu.ru/new',{'page':page} if page>1 else None)
+            log(f'pikabu: страница {page}: {response.url}')
+            if urlparse(response.url).path.rstrip('/')!='/new':
+                raise RuntimeError('Лента Свежее перенаправлена на '+response.url+'; хронология не подтверждена')
+            soup=BeautifulSoup(response.text,'html.parser')
             for x in soup.select('article.story, .story[data-story-id]'):
                 a=x.select_one('a.story__title-link, a[href*="/story/"]'); t=x.select_one('time[datetime], [data-time]')
                 if not a: continue
                 url=urljoin('https://pikabu.ru',a['href']); m=re.search(r'_(\d+)(?:[/?#]|$)',url)
                 if m and urlparse(url).hostname=='pikabu.ru': batch.append(post(site,m[1],a.get_text(strip=True),t.get('datetime') or t.get('data-time') if t else None,url))
+        if site=='habr': log(f'habr: страница {page}; публикаций: {len(batch)}; даты: {min((p["post_date"] for p in batch if p["post_date"]),default=None)} — {max((p["post_date"] for p in batch if p["post_date"]),default=None)}')
         fresh=[p for p in batch if p['post_id'] not in seen]
         if not fresh: log(f'{site}: пустая или повторная страница {page}; полнота не подтверждена'); return
         seen.update(p['post_id'] for p in fresh)
         yield page,fresh
+        if site=='habr' and isinstance(j.get('pagesCount'),int) and page>=j['pagesCount']:
+            log('habr: конец доступной ленты; историческая полнота не подтверждена'); return
     log(f'{site}: достигнут лимит страниц; архив может быть неполным')
 
 def row(p,id,text,date,author=None,parent=None,rating=None,level=None):
@@ -75,7 +63,7 @@ def row(p,id,text,date,author=None,parent=None,rating=None,level=None):
 def comments(c,p):
     site=p['site']; id=p['post_id']; out=[]
     if site=='habr':
-        j=c.get(f'https://habr.com/kek/v2/articles/{id}/comments/').json()
+        j=c.get(f'https://habr.com/kek/v2/articles/{id}/comments/',{'fl':'ru','hl':'ru'}).json()
         items=j['comments']; items=items.values() if isinstance(items,dict) else items
         for x in items:
             a=x.get('author') or {}; s=x.get('score'); s=s.get('total') if isinstance(s,dict) else s
@@ -95,7 +83,7 @@ def comments(c,p):
     return out
 
 def collect(sites,start,end,max_pages,mode,lookback,keywords,min_comments,anon,log,progress):
-    c=Client(); rows=[]; reports=[]; salt=secrets.token_bytes(32); seen=set()
+    log('Версия collector: 0.3-habr'); c=Client(); rows=[]; reports=[]; salt=secrets.token_bytes(32); seen=set()
     for site in sites:
         report=dict(site=site,pages=0,found=0,processed=0,errors=0,unknown_dates=0,unverified_threads=0); reports.append(report)
         try:
@@ -127,5 +115,8 @@ def collect(sites,start,end,max_pages,mode,lookback,keywords,min_comments,anon,l
                 # Conservative: stop only if all dates are known and older than the lower boundary.
                 if all(p['post_date'] and p['post_date']<(lookback if mode=='comments' else start) for p in batch):
                     log(f'{site}: достигнута нижняя граница дат ленты (не гарантия полноты)'); break
-        except Exception as e: log(f'{site}: остановлено: {e}')
+        except Exception as e:
+            report['errors']+=1
+            log(f'{site}: остановлено: {e}')
     return rows,reports
+    
